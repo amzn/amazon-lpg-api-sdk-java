@@ -79,7 +79,9 @@ jobs:
         with:
           distribution: corretto
           java-version: '8'
-          cache: maven
+          # No dependency cache: any job on main (the connection-test workflow
+          # too) can save an Actions cache this job would restore next to the
+          # signing key, so it downloads from Central every time.
           server-id: central                              # == publishingServerId
           server-username-env-var: CENTRAL_TOKEN_USERNAME
           server-password-env-var: CENTRAL_TOKEN_PASSWORD

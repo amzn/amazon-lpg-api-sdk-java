@@ -1,0 +1,40 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Builds and checks the connection test on every change under connection-test/: unit tests, uat.sh's own checks and
+# cfn-lint on the template.
+name: connection-test
+on:
+  pull_request:
+    paths: ['connection-test/**', '.github/workflows/connection-test.yml']
+  push:
+    branches: [main]
+    paths: ['connection-test/**', '.github/workflows/connection-test.yml']
+permissions:
+  contents: read
+# A newer push or PR update cancels the run it replaces; on main, a running
+# build is never cancelled (GitHub may still drop an older one still queued).
+concurrency:
+  group: connection-test-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: connection-test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: corretto
+          java-version: '17'
+          cache: maven
+          # Its own cache key; the publish workflow's signing job restores no cache at all.
+          cache-dependency-path: connection-test/pom.xml
+      - run: mvn -B -ntp verify
+      - run: pipx install cfn-lint==1.58.0
+      - run: tools/test-uat-sh.sh
+      - run: tools/lint-template.sh

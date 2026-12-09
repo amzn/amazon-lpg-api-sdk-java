@@ -1,0 +1,21 @@
+{
+  "about": "Example LPG test-endpoint failure messages; ids and codes are placeholders.",
+  "rows": [
+    {"change": "productCode with a typo", "step": "CreateOffer", "createdHere": false, "category": "PARTNER_SETUP", "hint": "PRODUCT_UNKNOWN",
+     "message": "outcome unknown after a retry (LPGNonTransientServiceException status=500 requestId=r-1 message=Product Definition not found for partner code :PARTNER, product code: PRODUCT_TYPO, currency code: CNY, then LPGNonTransientServiceException status=500 requestId=r-2 message=Product Definition not found for partner code :PARTNER, product code: PRODUCT_TYPO, currency code: CNY); an offer may exist, holding the seller until it expires"},
+    {"change": "currency USD", "step": "CreateOffer", "createdHere": false, "category": "PARTNER_SETUP", "hint": "PRODUCT_UNKNOWN",
+     "message": "outcome unknown after a retry (LPGNonTransientServiceException status=500 requestId=r-3 message=Product Definition not found for partner code :PARTNER, product code: PRODUCT, currency code: USD, then LPGNonTransientServiceException status=500 requestId=r-4 message=Product Definition not found for partner code :PARTNER, product code: PRODUCT, currency code: USD); an offer may exist, holding the seller until it expires"},
+    {"change": "marketplace DE on the US endpoint", "step": "Preflight", "createdHere": false, "category": "PARTNER_SETUP", "hint": "MARKETPLACE_ENDPOINT",
+     "message": "Preflight failed: LPG call (LPGInvalidRequestException status=400 requestId=r-5 illegalArguments=[\"offerId\"] message=Resource ID belongs to a EUAmazon marketplace (country DE), which is not served by this USAmazon endpoint.)"},
+    {"change": "the EU endpoint for a US partner", "step": "Preflight", "createdHere": false, "category": "PARTNER_SETUP", "hint": "MARKETPLACE_ENDPOINT",
+     "message": "Preflight failed: LPG call (LPGInvalidRequestException status=400 requestId=r-6 illegalArguments=[\"offerId\"] message=Resource ID belongs to a USAmazon marketplace (country US), which is not served by this EUAmazon endpoint.)"},
+    {"change": "a made-up merchant token", "step": "CreateOffer", "createdHere": false, "category": "PARTNER_SETUP", "hint": "TOKEN_FORMAT",
+     "message": "outcome unknown after a retry (LPGNonTransientServiceException status=500 requestId=r-7 message=Invalid token format, then LPGNonTransientServiceException status=500 requestId=r-8 message=Invalid token format); an offer may exist, holding the seller until it expires"},
+    {"change": "a seller with no deposit method", "step": "LockAccountAndConfirm", "createdHere": true, "category": "PARTNER_DATA", "hint": "NO_DEPOSIT_METHOD",
+     "message": "LPGInvalidRequestException status=404 requestId=r-9 message=Resource Payment Account details is not found"},
+    {"change": "a seller with an open credit approval", "step": "CreateOffer", "createdHere": false, "category": "PARTNER_DATA", "hint": "OFFER_VALIDATION",
+     "message": "LPGInvalidRequestException status=400 requestId=r-10 message=Request failed validation"},
+    {"change": "a run stopped while it waited", "step": "WaitAfterCreditApproval", "createdHere": true, "category": "CLEANUP_NEEDED", "hint": "STOPPED",
+     "message": "execution ABORTED"}
+  ]
+}

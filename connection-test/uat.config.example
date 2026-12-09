@@ -1,0 +1,58 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Connection test settings. Copy to uat.config and fill in; ./uat.sh reads it. Keep uat.config out of git.
+# Your credentials and merchant tokens never go in this file: they go in the secret file (docs/secret-file.md).
+
+# Required.
+# The product under test, from your Amazon Lending onboarding.
+partnerCode=YOUR_PARTNER_CODE
+productCode=YOUR_PRODUCT_CODE
+# The product's currency (ISO code); it is not derived from the marketplace.
+currency=USD
+# The marketplace, as LPG names it; it picks the test endpoint: US, CA, MX (NA_TEST); UK, DE, FR, IT, ES, NL, BE,
+# AE, SA, EG, IN (EU_TEST); JP, AU (AP_TEST).
+marketplace=US
+# The AWS region your stack is deployed in.
+region=us-west-2
+# Your secret file (a relative path is read from this file's folder); ./uat.sh deploy and ./uat.sh secret load it
+# into the stack. Keep it readable only by you (chmod 600) and out of git (.gitignore lists secret.json). The line is
+# required; the file too, unless you deploy with SKIP_SECRET=1 (keys only in Secrets Manager: see docs/secret-file.md).
+secretFile=secret.json
+
+# Optional: your product's terms, which every run uses (a run option such as amount=5000 wins; a run from an id
+# keeps to your resource's: docs/products.md). Remove the # and change the value; each line shows the default. Use
+# terms your product allows.
+# How your product is priced: APR (default) or REPAYMENT_RATE (if LPG asks your product for a repayment rate, e.g.
+# a merchant cash advance or flexible funding line).
+pricing=APR
+# The offer and loan amount, in the product's currency.
+#amount=10000
+# The APR, as a fraction: 0.12 is 12%.
+#apr=0.12
+# The repayment rate, as a fraction: only with pricing=REPAYMENT_RATE.
+#repaymentRate=0.10
+# The term, in termUnit units (DAY, WEEK or MONTH).
+#term=12
+#termUnit=MONTH
+# The credit approval's processing fee.
+#processingFee=0
+
+# Optional overrides: remove the # and change the value. Each line shows the default.
+# The CloudFormation stack: it must start with lpg-uat-runner, be at most 44 characters, and hold no -Stage- nor end
+# in -Stage.
+#stackName=lpg-uat-runner
+# The AWS CLI profile (default: your default credentials).
+#awsProfile=
+# The runner Lambda's memory in MB: 512, 1024, 2048 or 3008. New AWS accounts may only allow 512.
+#lambdaMemoryMb=512
+# The permissions boundary for the stack's roles, needed when you deploy with docs/deployer-policy.json (create it
+# once from docs/runner-boundary-policy.json, named lpg-uat-runner-boundary; update it before ./uat.sh deploy when
+# that file changes). Default: none.
+#permissionsBoundaryArn=
+# An SNS topic the stack's three alarms notify when a run fails, times out or is stopped. Default: none.
+#alarmTopicArn=
+# The secret the stack creates (it must start with lpg-uat-runner); a second stack in the account needs its own.
+#secretName=lpg-uat-runner/credentials
+# The test endpoint, only for a marketplace the list above does not name (ask Amazon Lending): NA_TEST, EU_TEST or
+# AP_TEST. Production is refused.
+#endpoint=

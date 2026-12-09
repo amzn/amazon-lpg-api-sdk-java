@@ -16,3 +16,13 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+  - package-ecosystem: maven
+    directory: /connection-test
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      # google-http-client must stay at the version the LPG Java SDK uses (dependencyConvergence fails otherwise).
+      - dependency-name: com.google.http-client:*
+      # Moved in sdk-test with each SDK release, together with google-http-client above.
+      - dependency-name: software.amazon.lending:amazon-lpg-api-sdk-java

@@ -1,0 +1,18 @@
+# A partner's settings, secret file, key files and reports are ignored by git.
+uat.config
+uat.config.bak*
+uat.config~
+.uat.config.sw?
+secret.json
+*secret*.json
+*secret*.json.bak*
+*secret*.json~
+.*secret*.json.sw?
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+/reports/
+# Maven build output (the repository root ignores it too; this keeps the project self-contained).
+/target/

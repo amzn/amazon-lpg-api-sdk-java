@@ -20,5 +20,10 @@ public enum LoanStatus {
     ACTIVE,
     OVERDUE,
     CLOSED,
-    COLLECTIONS
+    COLLECTIONS,
+    /**
+     * The loan was invalidated by Amazon because it was created in error. This is a real loan status
+     * returned by the gateway, not a marker for an unrecognized value. It is terminal.
+     */
+    INVALID
 }
