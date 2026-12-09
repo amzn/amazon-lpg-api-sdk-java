@@ -959,6 +959,15 @@ try {
 
 Note: If you already hold a MessageHandler instance (e.g. LPGMessageHandler), you can also call `messageHandler.encryptBankAccountNumber(bankAccountNumber)` directly, as MessageHandler exposes the same method via the `com.amazon.lending.security.MessageHandler` interface.
 
+## Connection test
+
+[`connection-test/`](connection-test/README.md) is a separate tool, built on
+this SDK, that runs the LPG test lifecycle from your own AWS account against an
+LPG test endpoint: offer, application, credit approval, loan, loan-data
+reporting and cleanup, ending with a PDF and JSON report. It is a standalone
+Maven project with its own build and licence notices, and is not part of the
+SDK artifact.
+
 ## Building from source
 
 ```

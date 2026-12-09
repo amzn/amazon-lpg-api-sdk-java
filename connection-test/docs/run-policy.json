@@ -1,0 +1,63 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadTheStack",
+      "Effect": "Allow",
+      "Action": [
+        "cloudformation:DescribeStacks",
+        "cloudformation:DescribeStackResources"
+      ],
+      "Resource": "arn:aws:cloudformation:*:*:stack/lpg-uat-runner*/*"
+    },
+    {
+      "Sid": "StartAndListRuns",
+      "Effect": "Allow",
+      "Action": [
+        "states:StartExecution",
+        "states:ListExecutions"
+      ],
+      "Resource": "arn:aws:states:*:*:stateMachine:ConnectionTest-lpg-uat-runner*"
+    },
+    {
+      "Sid": "StagesStartOnlyFromATest",
+      "Effect": "Deny",
+      "Action": "states:StartExecution",
+      "Resource": "arn:aws:states:*:*:stateMachine:ConnectionTest-lpg-uat-runner*-Stage-*"
+    },
+    {
+      "Sid": "StagesStopOnlyWithTheirTest",
+      "Effect": "Deny",
+      "Action": "states:StopExecution",
+      "Resource": "arn:aws:states:*:*:execution:ConnectionTest-lpg-uat-runner*-Stage-*:*"
+    },
+    {
+      "Sid": "FollowRuns",
+      "Effect": "Allow",
+      "Action": [
+        "states:DescribeExecution",
+        "states:GetExecutionHistory"
+      ],
+      "Resource": "arn:aws:states:*:*:execution:ConnectionTest-lpg-uat-runner*:*"
+    },
+    {
+      "Sid": "StopRuns",
+      "Effect": "Allow",
+      "Action": "states:StopExecution",
+      "Resource": "arn:aws:states:*:*:execution:ConnectionTest-lpg-uat-runner*:*"
+    },
+    {
+      "Sid": "ReadTheRunnerLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:FilterLogEvents",
+        "logs:GetLogEvents",
+        "logs:DescribeLogStreams"
+      ],
+      "Resource": [
+        "arn:aws:logs:*:*:log-group:lpg-uat-runner*",
+        "arn:aws:logs:*:*:log-group:lpg-uat-runner*:log-stream:*"
+      ]
+    }
+  ]
+}

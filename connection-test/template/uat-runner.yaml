@@ -1,0 +1,2834 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+# LPG UAT runner: the CloudFormation template partners deploy. Do not rename a logical id: renaming one replaces that
+# resource in a deployed stack.
+# The state machines are hand-maintained: StateMachineTest pins every copy of the blocks they share.
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'LPG UAT runner: runs the LPG UAT lifecycle against an LPG test endpoint. With the policies in docs/, the
+  stack name must start with lpg-uat-runner'
+Parameters:
+  PartnerCode: {Type: String, Description: 'LPG partner code, e.g. YOUR_PARTNER_CODE'}
+  Marketplace: {Type: String, Description: Marketplace the test offers are created in}
+  ProductCode:
+    Type: String
+    Description: LPG product code for the test offers, e.g. YOUR_PRODUCT_CODE
+  Currency:
+    Type: String
+    AllowedPattern: ^[A-Z]{3}$
+    Description: Currency of the product, e.g. USD. Not derived from the marketplace
+  Endpoint:
+    Type: String
+    AllowedValues: [AP_TEST, EU_TEST, NA_TEST]
+    Description: LPG test endpoint (SDK LPGEndpoint name), e.g. NA_TEST.
+      Production is not allowed
+  SecretName:
+    Type: String
+    AllowedPattern: ^lpg-uat-runner[A-Za-z0-9/_+=.@-]*$
+    ConstraintDescription: must start with lpg-uat-runner, the prefix the policies in docs/ allow
+    Description: Name of the secret this stack creates; fill it with your credentials after deploy
+  LambdaMemoryMb:
+    Type: Number
+    Default: '512'
+    AllowedValues: ['512', '1024', '2048', '3008']
+    Description: Runner Lambda memory in MB. Use 512 if your account rejects larger functions
+  CodeBucket:
+    Type: String
+    AllowedPattern: ^lpg-uat-runner-[a-z0-9.-]+$
+    ConstraintDescription: must start with lpg-uat-runner-, the prefix docs/deployer-policy.json allows
+    Description: S3 bucket holding the runner jar (same region as the stack)
+  CodeKey:
+    Type: String
+    Description: S3 key of the runner jar, e.g. uat-runner/<sha256 prefix>.jar
+  CodeObjectVersion:
+    Type: String
+    Default: ''
+    Description: Optional S3 object version of the runner jar (versioned buckets)
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ''
+    Description: Optional ARN of a managed policy set as the permissions boundary of the stack's three roles. Needed
+      when you deploy with docs/deployer-policy.json, which allows only the boundary named lpg-uat-runner-boundary
+      (docs/runner-boundary-policy.json)
+  AlarmTopicArn:
+    Type: String
+    Default: ''
+    Description: Optional ARN of an SNS topic the alarms notify when a run fails, times out or is stopped. Set it
+      here rather than on the alarms, where the next stack update would remove it
+Resources:
+  PartnerSecretKeyE6E93E02:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Encrypts the LPG UAT runner secret and its log group
+      EnableKeyRotation: true
+      Tags: [{Key: 'lpg-uat-runner:stack', Value: {Ref: 'AWS::StackName'}}]
+      KeyPolicy:
+        Statement:
+          # The account manages the key but uses it only through Secrets Manager.
+          - Action: ['kms:CreateAlias', 'kms:Describe*', 'kms:Enable*', 'kms:List*', 'kms:Put*', 'kms:Update*',
+              'kms:Revoke*', 'kms:Disable*', 'kms:Get*', 'kms:Delete*', 'kms:TagResource', 'kms:UntagResource',
+              'kms:ScheduleKeyDeletion', 'kms:CancelKeyDeletion', 'kms:RotateKeyOnDemand']
+            Effect: Allow
+            Principal:
+              AWS:
+                Fn::Sub: 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Resource: '*'
+            Condition:
+              StringEquals: {'aws:PrincipalAccount': {Ref: 'AWS::AccountId'}}
+          - Action: ['kms:Encrypt', 'kms:Decrypt', 'kms:ReEncrypt*', 'kms:GenerateDataKey*']
+            Effect: Allow
+            Principal:
+              AWS:
+                Fn::Sub: 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Resource: '*'
+            Condition:
+              StringEquals:
+                'aws:PrincipalAccount': {Ref: 'AWS::AccountId'}
+                'kms:ViaService': {'Fn::Sub': 'secretsmanager.${AWS::Region}.amazonaws.com'}
+          - Action: ['kms:Encrypt*', 'kms:Decrypt*', 'kms:ReEncrypt*', 'kms:GenerateDataKey*', 'kms:Describe*']
+            Effect: Allow
+            Principal: {Service: {'Fn::Sub': 'logs.${AWS::Region}.amazonaws.com'}}
+            Resource: '*'
+            Condition:
+              ArnEquals:
+                'kms:EncryptionContext:aws:logs:arn':
+                  Fn::Sub: 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${AWS::StackName}-logs'
+        Version: '2012-10-17'
+    UpdateReplacePolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
+  PartnerSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: LPG UAT runner credentials and keys; JSON fields are listed in the README
+      KmsKeyId: {'Fn::GetAtt': [PartnerSecretKeyE6E93E02, Arn]}
+      Name: {Ref: SecretName}
+    UpdateReplacePolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
+  PartnerSecretPolicy:
+    Type: AWS::SecretsManager::ResourcePolicy
+    Properties:
+      SecretId: {Ref: PartnerSecret}
+      BlockPublicPolicy: true
+      ResourcePolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: OnlyTheRunnerReadsIt
+            Effect: Deny
+            Principal: '*'
+            Action: secretsmanager:GetSecretValue
+            Resource: '*'
+            Condition:
+              ArnNotEquals: {'aws:PrincipalArn': {'Fn::GetAtt': [RunnerRoleBA0605C0, Arn]}}
+          # Also checks the function, since another function could be given the same role.
+          - Sid: OnlyTheRunnerFunctionReadsIt
+            Effect: Deny
+            Principal: '*'
+            Action: secretsmanager:GetSecretValue
+            Resource: '*'
+            Condition:
+              ArnNotEquals: {'lambda:SourceFunctionArn': {'Fn::GetAtt': [UatRunner496F9A21, Arn]}}
+    # Retained with the secret, so a deleted stack does not leave the secret readable by the account.
+    UpdateReplacePolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
+  RunnerLogsF9B1C0E8:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      KmsKeyId: {'Fn::GetAtt': [PartnerSecretKeyE6E93E02, Arn]}
+      LogGroupName: {'Fn::Sub': '${AWS::StackName}-logs'}
+      RetentionInDays: 30
+    UpdateReplacePolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
+  RunnerRoleBA0605C0:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - Action: sts:AssumeRole
+            Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Condition:
+              StringEquals: {'aws:SourceAccount': {Ref: 'AWS::AccountId'}}
+        Version: '2012-10-17'
+      PermissionsBoundary:
+        Fn::If: [HasPermissionsBoundary, {Ref: PermissionsBoundaryArn}, {Ref: 'AWS::NoValue'}]
+      Policies:
+        - PolicyDocument:
+            Statement:
+              - Action: secretsmanager:GetSecretValue
+                Effect: Allow
+                Resource: {Ref: PartnerSecret}
+              - Action: kms:Decrypt
+                Effect: Allow
+                Resource: {'Fn::GetAtt': [PartnerSecretKeyE6E93E02, Arn]}
+                Condition:
+                  StringEquals: {'kms:ViaService': {'Fn::Sub': 'secretsmanager.${AWS::Region}.amazonaws.com'}}
+              - Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Effect: Allow
+                Resource: {'Fn::GetAtt': [RunnerLogsF9B1C0E8, Arn]}
+            Version: '2012-10-17'
+          PolicyName: UatRunner
+  UatRunner496F9A21:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code:
+        S3Bucket: {Ref: CodeBucket}
+        S3Key: {Ref: CodeKey}
+        S3ObjectVersion:
+          Fn::If: [HasCodeObjectVersion, {Ref: CodeObjectVersion}, {Ref: 'AWS::NoValue'}]
+      Environment:
+        Variables:
+          CURRENCY: {Ref: Currency}
+          ENDPOINT: {Ref: Endpoint}
+          MARKETPLACE: {Ref: Marketplace}
+          PARTNER_CODE: {Ref: PartnerCode}
+          PRODUCT_CODE: {Ref: ProductCode}
+          SECRET_ARN: {Ref: PartnerSecret}
+      Handler: com.amazon.lending.uat.lambda.Handler::handleRequest
+      LoggingConfig: {LogGroup: {Ref: RunnerLogsF9B1C0E8}}
+      MemorySize: {Ref: LambdaMemoryMb}
+      Role: {'Fn::GetAtt': [RunnerRoleBA0605C0, Arn]}
+      Runtime: java17.al2023
+      Timeout: 300
+  # The run tests' role (Happy, AccountLock, Reject, Abandon, All, and FromId): invokes the runner and starts the stages.
+  # Kept logical id: renaming it would replace the role in deployed stacks.
+  UatHappyPathRole1DDE5F27:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - Action: sts:AssumeRole
+            Effect: Allow
+            Principal: {Service: states.amazonaws.com}
+            Condition:
+              StringEquals: {'aws:SourceAccount': {Ref: 'AWS::AccountId'}}
+        Version: '2012-10-17'
+      PermissionsBoundary:
+        Fn::If: [HasPermissionsBoundary, {Ref: PermissionsBoundaryArn}, {Ref: 'AWS::NoValue'}]
+  UatHappyPathRoleDefaultPolicy4F51C326:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyDocument:
+        Statement:
+          - Action: lambda:InvokeFunction
+            Effect: Allow
+            Resource:
+              - {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+              - {'Fn::Sub': '${UatRunner496F9A21.Arn}:*'}
+          # Runs each stage as a stage execution and waits for it to end (startExecution.sync), which needs the
+          # stages' executions and the rule Step Functions manages to hear when they end.
+          - Action: states:StartExecution
+            Effect: Allow
+            Resource:
+              - {Ref: OfferStage}
+              - {Ref: ApplicationStage}
+              - {Ref: AccountLockStage}
+              - {Ref: CreditApprovalStage}
+              - {Ref: LoanStage}
+              - {Ref: RepaymentsStage}
+              - {Ref: ReportingStage}
+          - Action: ['states:DescribeExecution', 'states:StopExecution']
+            Effect: Allow
+            Resource:
+              - {'Fn::Sub': 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${OfferStage.Name}:*'}
+              - {'Fn::Sub': 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${ApplicationStage.Name}:*'}
+              - {'Fn::Sub': 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${AccountLockStage.Name}:*'}
+              - {'Fn::Sub': 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${CreditApprovalStage.Name}:*'}
+              - {'Fn::Sub': 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${LoanStage.Name}:*'}
+              - {'Fn::Sub': 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${RepaymentsStage.Name}:*'}
+              - {'Fn::Sub': 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${ReportingStage.Name}:*'}
+          - Action: ['events:PutTargets', 'events:PutRule', 'events:DescribeRule']
+            Effect: Allow
+            Resource: {'Fn::Sub': 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForStepFunctionsExecutionRule'}
+        Version: '2012-10-17'
+      PolicyName: UatHappyPathRoleDefaultPolicy4F51C326
+      Roles: [{Ref: UatHappyPathRole1DDE5F27}]
+  # Invoke-only: the stages' role, and CleanupOnly's, which starts no stage.
+  UatStageRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - Action: sts:AssumeRole
+            Effect: Allow
+            Principal: {Service: states.amazonaws.com}
+            Condition:
+              StringEquals: {'aws:SourceAccount': {Ref: 'AWS::AccountId'}}
+        Version: '2012-10-17'
+      PermissionsBoundary:
+        Fn::If: [HasPermissionsBoundary, {Ref: PermissionsBoundaryArn}, {Ref: 'AWS::NoValue'}]
+  UatStageRolePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyDocument:
+        Statement:
+          - Action: lambda:InvokeFunction
+            Effect: Allow
+            Resource:
+              - {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+              - {'Fn::Sub': '${UatRunner496F9A21.Arn}:*'}
+        Version: '2012-10-17'
+      PolicyName: UatStageRolePolicy
+      Roles: [{Ref: UatStageRole}]
+  UatHappyPathD2D8D89C:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-Happy'}
+      RoleArn: {'Fn::GetAtt': [UatHappyPathRole1DDE5F27, Arn]}
+      Definition:
+        Comment: 'The happy path: offer, application, credit approval, loan and reporting, then cleanup. Set accountLockRequired or includeRepayments in the input to add the account lock or the repayments. Each stage is its own state machine; in an execution, select its box to open the stage''s run. Once a step fails, the rest of its stage passes through without calling LPG, and the stage''s failed state then leads to Clean up.'
+        TimeoutSeconds: 1800
+        StartAt: Check run name
+        States:
+          # In every run test: JSONata only here, as JSONPath has no string length. 55 is 80, Step Functions' name
+          # limit, less the longest suffix a test gives its stages' runs (-account-lock-application, 25).
+          Check run name:
+            Type: Choice
+            QueryLanguage: JSONata
+            Choices:
+              - Condition: '{% $length($states.context.Execution.Name) > 55 %}'
+                Next: Run name too long
+            Default: Test settings
+          Run name too long: {Type: Fail, Error: UatRunNameTooLong, Cause: 'The execution name has more than 55 characters: its stages'' runs, named <name>-<test>-<stage> (in All, <name>-all-<stage>-<scenario>), would pass Step Functions'' 80. Start the test again with a shorter name, or none.'}
+          Test settings: {Type: Pass, Parameters: {given.$: $, settings: {scenario: happy}}, Next: Init}
+          Init:
+            Type: Pass
+            Parameters: {input.$: 'States.JsonMerge($.given, $.settings, false)', state: {runId.$: 'States.Format(''{}-{}'', $$.Execution.Name, States.UUID())'}}
+            Next: Preflight
+          Preflight:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Preflight}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Preflight failed}]
+            Next: Check Preflight
+          Check Preflight:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Preflight failed
+            Default: Happy scenario
+          Preflight failed: {Type: Pass, Next: Clean up}
+          Happy scenario:
+            Type: Pass
+            Result: {name: happy, start: StartHappy}
+            ResultPath: $.scenario
+            Next: Offer
+          Offer:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${OfferArn}
+              Name.$: States.Format('{}-happy-offer', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Offer failed}]
+            Next: Check Offer
+          Check Offer:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Offer failed
+            Default: Application
+          Offer failed: {Type: Pass, Next: Clean up}
+          Application:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${ApplicationArn}
+              Name.$: States.Format('{}-happy-application', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: Check Application
+          Check Application:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Application failed
+            Default: Account lock needed?
+          Application failed: {Type: Pass, Next: Clean up}
+          Account lock needed?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.state.accountLockRequired, IsPresent: true}
+                  - {Variable: $.state.accountLockRequired, BooleanEquals: true}
+                Next: Account lock
+            Default: Credit approval
+          Account lock:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${AccountLockArn}
+              Name.$: States.Format('{}-happy-lock', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Account lock failed}]
+            Next: Check Account lock
+          Check Account lock:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Account lock failed
+            Default: Credit approval
+          Account lock failed: {Type: Pass, Next: Clean up}
+          Credit approval:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${CreditApprovalArn}
+              Name.$: States.Format('{}-happy-credit', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Credit approval failed}]
+            Next: Check Credit approval
+          Check Credit approval:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Credit approval failed
+            Default: Loan
+          Credit approval failed: {Type: Pass, Next: Clean up}
+          Loan:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${LoanArn}
+              Name.$: States.Format('{}-happy-loan', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Loan failed}]
+            Next: Check Loan
+          Check Loan:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Loan failed
+            Default: Include repayments?
+          Loan failed: {Type: Pass, Next: Clean up}
+          Include repayments?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.input.includeRepayments, IsPresent: true}
+                  - Or:
+                      - And:
+                          - {Variable: $.input.includeRepayments, IsBoolean: true}
+                          - {Variable: $.input.includeRepayments, BooleanEquals: true}
+                      - And:
+                          - {Variable: $.input.includeRepayments, IsString: true}
+                          - {Variable: $.input.includeRepayments, StringEquals: 'true'}
+                Next: Repayments
+            Default: Reporting
+          Repayments:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${RepaymentsArn}
+              Name.$: States.Format('{}-happy-repayments', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Repayments failed}]
+            Next: Check Repayments
+          Check Repayments:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Repayments failed
+            Default: Reporting
+          Repayments failed: {Type: Pass, Next: Clean up}
+          Reporting:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${ReportingArn}
+              Name.$: States.Format('{}-happy-reporting', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Reporting failed}]
+            Next: Check Reporting
+          Check Reporting:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Reporting failed
+            Default: Clean up
+          Reporting failed: {Type: Pass, Next: Clean up}
+          # In every run test: after a failure Clean up picks CleanupAfterError, the same task as Cleanup, so that the
+          # console graph and the CLI's lines show which path the run took; Check Cleanup decides the end.
+          Clean up:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: CleanupAfterError
+            Default: Cleanup
+          Cleanup:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Cleanup}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.cleanupError
+                Next: CleanupThrew
+            Next: Check Cleanup
+          CleanupAfterError:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Cleanup}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.cleanupError
+                Next: CleanupThrew
+            Next: Check Cleanup
+          CleanupThrew:
+            Type: Pass
+            Result: true
+            ResultPath: $.state.cleanupFailed
+            Next: Check Cleanup
+          Check Cleanup:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.state.cleanupFailed, IsPresent: true}
+                  - {Variable: $.state.cleanupFailed, BooleanEquals: true}
+                Next: CleanupFailed
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: RunFailed
+            Default: Done
+          RunFailed: {Type: Fail, Error: UatRunFailed, CausePath: States.JsonToString($.state)}
+          Done: {Type: Succeed}
+          CleanupFailed: {Type: Fail, Error: UatCleanupFailed, CausePath: States.JsonToString($.state)}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        OfferArn: {Ref: OfferStage}
+        ApplicationArn: {Ref: ApplicationStage}
+        AccountLockArn: {Ref: AccountLockStage}
+        CreditApprovalArn: {Ref: CreditApprovalStage}
+        LoanArn: {Ref: LoanStage}
+        RepaymentsArn: {Ref: RepaymentsStage}
+        ReportingArn: {Ref: ReportingStage}
+    DependsOn: [UatHappyPathRoleDefaultPolicy4F51C326]
+  AccountLockTest:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-AccountLock'}
+      RoleArn: {'Fn::GetAtt': [UatHappyPathRole1DDE5F27, Arn]}
+      Definition:
+        Comment: 'The account lock: offer, an application approved with an account lock, the lock confirmed, then cleanup. Each stage is its own state machine; in an execution, select its box to open the stage''s run. Once a step fails, the rest of its stage passes through without calling LPG, and the stage''s failed state then leads to Clean up.'
+        TimeoutSeconds: 1800
+        StartAt: Check run name
+        States:
+          Check run name:
+            Type: Choice
+            QueryLanguage: JSONata
+            Choices:
+              - Condition: '{% $length($states.context.Execution.Name) > 55 %}'
+                Next: Run name too long
+            Default: Test settings
+          Run name too long: {Type: Fail, Error: UatRunNameTooLong, Cause: 'The execution name has more than 55 characters: its stages'' runs, named <name>-<test>-<stage> (in All, <name>-all-<stage>-<scenario>), would pass Step Functions'' 80. Start the test again with a shorter name, or none.'}
+          Test settings: {Type: Pass, Parameters: {given.$: $, settings: {scenario: happy, accountLockRequired: true}}, Next: Init}
+          Init:
+            Type: Pass
+            Parameters: {input.$: 'States.JsonMerge($.given, $.settings, false)', state: {runId.$: 'States.Format(''{}-{}'', $$.Execution.Name, States.UUID())'}}
+            Next: Preflight
+          Preflight:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Preflight}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Preflight failed}]
+            Next: Check Preflight
+          Check Preflight:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Preflight failed
+            Default: Happy scenario
+          Preflight failed: {Type: Pass, Next: Clean up}
+          Happy scenario:
+            Type: Pass
+            Result: {name: happy, start: StartHappy}
+            ResultPath: $.scenario
+            Next: Offer
+          Offer:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${OfferArn}
+              Name.$: States.Format('{}-account-lock-offer', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Offer failed}]
+            Next: Check Offer
+          Check Offer:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Offer failed
+            Default: Application
+          Offer failed: {Type: Pass, Next: Clean up}
+          Application:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${ApplicationArn}
+              Name.$: States.Format('{}-account-lock-application', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: Check Application
+          Check Application:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Application failed
+            Default: Account lock
+          Application failed: {Type: Pass, Next: Clean up}
+          Account lock:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${AccountLockArn}
+              Name.$: States.Format('{}-account-lock-lock', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Account lock failed}]
+            Next: Check Account lock
+          Check Account lock:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Account lock failed
+            Default: Clean up
+          Account lock failed: {Type: Pass, Next: Clean up}
+          Clean up:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: CleanupAfterError
+            Default: Cleanup
+          Cleanup:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Cleanup}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.cleanupError
+                Next: CleanupThrew
+            Next: Check Cleanup
+          CleanupAfterError:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Cleanup}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.cleanupError
+                Next: CleanupThrew
+            Next: Check Cleanup
+          CleanupThrew:
+            Type: Pass
+            Result: true
+            ResultPath: $.state.cleanupFailed
+            Next: Check Cleanup
+          Check Cleanup:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.state.cleanupFailed, IsPresent: true}
+                  - {Variable: $.state.cleanupFailed, BooleanEquals: true}
+                Next: CleanupFailed
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: RunFailed
+            Default: Done
+          RunFailed: {Type: Fail, Error: UatRunFailed, CausePath: States.JsonToString($.state)}
+          Done: {Type: Succeed}
+          CleanupFailed: {Type: Fail, Error: UatCleanupFailed, CausePath: States.JsonToString($.state)}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        OfferArn: {Ref: OfferStage}
+        ApplicationArn: {Ref: ApplicationStage}
+        AccountLockArn: {Ref: AccountLockStage}
+    DependsOn: [UatHappyPathRoleDefaultPolicy4F51C326]
+  RejectTest:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-Reject'}
+      RoleArn: {'Fn::GetAtt': [UatHappyPathRole1DDE5F27, Arn]}
+      Definition:
+        Comment: 'The lender rejects the application: offer, application, reject, then cleanup. Each stage is its own state machine; in an execution, select its box to open the stage''s run. Once a step fails, the rest of its stage passes through without calling LPG, and the stage''s failed state then leads to Clean up.'
+        TimeoutSeconds: 1800
+        StartAt: Check run name
+        States:
+          Check run name:
+            Type: Choice
+            QueryLanguage: JSONata
+            Choices:
+              - Condition: '{% $length($states.context.Execution.Name) > 55 %}'
+                Next: Run name too long
+            Default: Test settings
+          Run name too long: {Type: Fail, Error: UatRunNameTooLong, Cause: 'The execution name has more than 55 characters: its stages'' runs, named <name>-<test>-<stage> (in All, <name>-all-<stage>-<scenario>), would pass Step Functions'' 80. Start the test again with a shorter name, or none.'}
+          Test settings: {Type: Pass, Parameters: {given.$: $, settings: {scenario: reject}}, Next: Init}
+          Init:
+            Type: Pass
+            Parameters: {input.$: 'States.JsonMerge($.given, $.settings, false)', state: {runId.$: 'States.Format(''{}-{}'', $$.Execution.Name, States.UUID())'}}
+            Next: Preflight
+          Preflight:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Preflight}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Preflight failed}]
+            Next: Check Preflight
+          Check Preflight:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Preflight failed
+            Default: Reject scenario
+          Preflight failed: {Type: Pass, Next: Clean up}
+          Reject scenario:
+            Type: Pass
+            Result: {name: reject, start: StartReject}
+            ResultPath: $.scenario
+            Next: Offer
+          Offer:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${OfferArn}
+              Name.$: States.Format('{}-reject-offer', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Offer failed}]
+            Next: Check Offer
+          Check Offer:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Offer failed
+            Default: Application
+          Offer failed: {Type: Pass, Next: Clean up}
+          Application:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${ApplicationArn}
+              Name.$: States.Format('{}-reject-application', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: Check Application
+          Check Application:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Application failed
+            Default: Clean up
+          Application failed: {Type: Pass, Next: Clean up}
+          Clean up:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: CleanupAfterError
+            Default: Cleanup
+          Cleanup:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Cleanup}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.cleanupError
+                Next: CleanupThrew
+            Next: Check Cleanup
+          CleanupAfterError:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Cleanup}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.cleanupError
+                Next: CleanupThrew
+            Next: Check Cleanup
+          CleanupThrew:
+            Type: Pass
+            Result: true
+            ResultPath: $.state.cleanupFailed
+            Next: Check Cleanup
+          Check Cleanup:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.state.cleanupFailed, IsPresent: true}
+                  - {Variable: $.state.cleanupFailed, BooleanEquals: true}
+                Next: CleanupFailed
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: RunFailed
+            Default: Done
+          RunFailed: {Type: Fail, Error: UatRunFailed, CausePath: States.JsonToString($.state)}
+          Done: {Type: Succeed}
+          CleanupFailed: {Type: Fail, Error: UatCleanupFailed, CausePath: States.JsonToString($.state)}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        OfferArn: {Ref: OfferStage}
+        ApplicationArn: {Ref: ApplicationStage}
+    DependsOn: [UatHappyPathRoleDefaultPolicy4F51C326]
+  AbandonTest:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-Abandon'}
+      RoleArn: {'Fn::GetAtt': [UatHappyPathRole1DDE5F27, Arn]}
+      Definition:
+        Comment: 'The seller withdraws the application: offer, application, abandon, then cleanup. Each stage is its own state machine; in an execution, select its box to open the stage''s run. Once a step fails, the rest of its stage passes through without calling LPG, and the stage''s failed state then leads to Clean up.'
+        TimeoutSeconds: 1800
+        StartAt: Check run name
+        States:
+          Check run name:
+            Type: Choice
+            QueryLanguage: JSONata
+            Choices:
+              - Condition: '{% $length($states.context.Execution.Name) > 55 %}'
+                Next: Run name too long
+            Default: Test settings
+          Run name too long: {Type: Fail, Error: UatRunNameTooLong, Cause: 'The execution name has more than 55 characters: its stages'' runs, named <name>-<test>-<stage> (in All, <name>-all-<stage>-<scenario>), would pass Step Functions'' 80. Start the test again with a shorter name, or none.'}
+          Test settings: {Type: Pass, Parameters: {given.$: $, settings: {scenario: abandon}}, Next: Init}
+          Init:
+            Type: Pass
+            Parameters: {input.$: 'States.JsonMerge($.given, $.settings, false)', state: {runId.$: 'States.Format(''{}-{}'', $$.Execution.Name, States.UUID())'}}
+            Next: Preflight
+          Preflight:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Preflight}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Preflight failed}]
+            Next: Check Preflight
+          Check Preflight:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Preflight failed
+            Default: Abandon scenario
+          Preflight failed: {Type: Pass, Next: Clean up}
+          Abandon scenario:
+            Type: Pass
+            Result: {name: abandon, start: StartAbandon}
+            ResultPath: $.scenario
+            Next: Offer
+          Offer:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${OfferArn}
+              Name.$: States.Format('{}-abandon-offer', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Offer failed}]
+            Next: Check Offer
+          Check Offer:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Offer failed
+            Default: Application
+          Offer failed: {Type: Pass, Next: Clean up}
+          Application:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${ApplicationArn}
+              Name.$: States.Format('{}-abandon-application', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: Check Application
+          Check Application:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Application failed
+            Default: Clean up
+          Application failed: {Type: Pass, Next: Clean up}
+          Clean up:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: CleanupAfterError
+            Default: Cleanup
+          Cleanup:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Cleanup}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.cleanupError
+                Next: CleanupThrew
+            Next: Check Cleanup
+          CleanupAfterError:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Cleanup}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.cleanupError
+                Next: CleanupThrew
+            Next: Check Cleanup
+          CleanupThrew:
+            Type: Pass
+            Result: true
+            ResultPath: $.state.cleanupFailed
+            Next: Check Cleanup
+          Check Cleanup:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.state.cleanupFailed, IsPresent: true}
+                  - {Variable: $.state.cleanupFailed, BooleanEquals: true}
+                Next: CleanupFailed
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: RunFailed
+            Default: Done
+          RunFailed: {Type: Fail, Error: UatRunFailed, CausePath: States.JsonToString($.state)}
+          Done: {Type: Succeed}
+          CleanupFailed: {Type: Fail, Error: UatCleanupFailed, CausePath: States.JsonToString($.state)}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        OfferArn: {Ref: OfferStage}
+        ApplicationArn: {Ref: ApplicationStage}
+    DependsOn: [UatHappyPathRoleDefaultPolicy4F51C326]
+  AllTest:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-All'}
+      RoleArn: {'Fn::GetAtt': [UatHappyPathRole1DDE5F27, Arn]}
+      Definition:
+        Comment: 'The happy, reject and abandon scenarios in turn on one seller, each cleaned up before the next; it stops after a scenario that fails. Each stage is its own state machine; in an execution, select its box to open the stage''s run. Once a step fails, the rest of its stage passes through without calling LPG, and the stage''s failed state then leads to Clean up.'
+        TimeoutSeconds: 1800
+        StartAt: Check run name
+        States:
+          Check run name:
+            Type: Choice
+            QueryLanguage: JSONata
+            Choices:
+              - Condition: '{% $length($states.context.Execution.Name) > 55 %}'
+                Next: Run name too long
+            Default: Test settings
+          Run name too long: {Type: Fail, Error: UatRunNameTooLong, Cause: 'The execution name has more than 55 characters: its stages'' runs, named <name>-<test>-<stage> (in All, <name>-all-<stage>-<scenario>), would pass Step Functions'' 80. Start the test again with a shorter name, or none.'}
+          Test settings: {Type: Pass, Parameters: {given.$: $, settings: {scenario: all}}, Next: Init}
+          Init:
+            Type: Pass
+            Parameters: {input.$: 'States.JsonMerge($.given, $.settings, false)', state: {runId.$: 'States.Format(''{}-{}'', $$.Execution.Name, States.UUID())'}}
+            Next: Preflight
+          Preflight:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Preflight}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Preflight failed}]
+            Next: Check Preflight
+          Check Preflight:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Preflight failed
+            Default: Happy scenario
+          Preflight failed: {Type: Pass, Next: Clean up}
+          Happy scenario:
+            Type: Pass
+            Result: {name: happy, start: StartHappy}
+            ResultPath: $.scenario
+            Next: Offer
+          Reject scenario:
+            Type: Pass
+            Result: {name: reject, start: StartReject}
+            ResultPath: $.scenario
+            Next: Offer
+          Abandon scenario:
+            Type: Pass
+            Result: {name: abandon, start: StartAbandon}
+            ResultPath: $.scenario
+            Next: Offer
+          Offer:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${OfferArn}
+              Name.$: States.Format('{}-all-offer-{}', $$.Execution.Name, $.scenario.name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Offer failed}]
+            Next: Check Offer
+          Check Offer:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Offer failed
+            Default: Application
+          Offer failed: {Type: Pass, Next: Clean up}
+          Application:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${ApplicationArn}
+              Name.$: States.Format('{}-all-application-{}', $$.Execution.Name, $.scenario.name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: Check Application
+          Check Application:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Application failed
+            Default: Reject or abandon?
+          Application failed: {Type: Pass, Next: Clean up}
+          Reject or abandon?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.scenario.name, IsPresent: true}
+                  - {Variable: $.scenario.name, IsString: true}
+                  - {Variable: $.scenario.name, StringEquals: reject}
+                Next: Clean up
+              - And:
+                  - {Variable: $.scenario.name, IsPresent: true}
+                  - {Variable: $.scenario.name, IsString: true}
+                  - {Variable: $.scenario.name, StringEquals: abandon}
+                Next: Clean up
+            Default: Account lock needed?
+          Account lock needed?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.state.accountLockRequired, IsPresent: true}
+                  - {Variable: $.state.accountLockRequired, BooleanEquals: true}
+                Next: Account lock
+            Default: Credit approval
+          Account lock:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${AccountLockArn}
+              Name.$: States.Format('{}-all-lock-{}', $$.Execution.Name, $.scenario.name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Account lock failed}]
+            Next: Check Account lock
+          Check Account lock:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Account lock failed
+            Default: Credit approval
+          Account lock failed: {Type: Pass, Next: Clean up}
+          Credit approval:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${CreditApprovalArn}
+              Name.$: States.Format('{}-all-credit-{}', $$.Execution.Name, $.scenario.name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Credit approval failed}]
+            Next: Check Credit approval
+          Check Credit approval:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Credit approval failed
+            Default: Loan
+          Credit approval failed: {Type: Pass, Next: Clean up}
+          Loan:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${LoanArn}
+              Name.$: States.Format('{}-all-loan-{}', $$.Execution.Name, $.scenario.name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Loan failed}]
+            Next: Check Loan
+          Check Loan:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Loan failed
+            Default: Include repayments?
+          Loan failed: {Type: Pass, Next: Clean up}
+          Include repayments?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.input.includeRepayments, IsPresent: true}
+                  - Or:
+                      - And:
+                          - {Variable: $.input.includeRepayments, IsBoolean: true}
+                          - {Variable: $.input.includeRepayments, BooleanEquals: true}
+                      - And:
+                          - {Variable: $.input.includeRepayments, IsString: true}
+                          - {Variable: $.input.includeRepayments, StringEquals: 'true'}
+                Next: Repayments
+            Default: Reporting
+          Repayments:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${RepaymentsArn}
+              Name.$: States.Format('{}-all-repayments-{}', $$.Execution.Name, $.scenario.name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Repayments failed}]
+            Next: Check Repayments
+          Check Repayments:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Repayments failed
+            Default: Reporting
+          Repayments failed: {Type: Pass, Next: Clean up}
+          Reporting:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${ReportingArn}
+              Name.$: States.Format('{}-all-reporting-{}', $$.Execution.Name, $.scenario.name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Reporting failed}]
+            Next: Check Reporting
+          Check Reporting:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Reporting failed
+            Default: Clean up
+          Reporting failed: {Type: Pass, Next: Clean up}
+          Clean up:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: CleanupAfterError
+            Default: Cleanup
+          Cleanup:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Cleanup}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.cleanupError
+                Next: CleanupThrew
+            Next: Check Cleanup
+          CleanupAfterError:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Cleanup}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.cleanupError
+                Next: CleanupThrew
+            Next: Check Cleanup
+          CleanupThrew:
+            Type: Pass
+            Result: true
+            ResultPath: $.state.cleanupFailed
+            Next: Check Cleanup
+          Check Cleanup:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.state.cleanupFailed, IsPresent: true}
+                  - {Variable: $.state.cleanupFailed, BooleanEquals: true}
+                Next: CleanupFailed
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: RunFailed
+            Default: Next scenario?
+          Next scenario?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.scenario.name, IsPresent: true}
+                  - {Variable: $.scenario.name, IsString: true}
+                  - {Variable: $.scenario.name, StringEquals: happy}
+                Next: Reject scenario
+              - And:
+                  - {Variable: $.scenario.name, IsPresent: true}
+                  - {Variable: $.scenario.name, IsString: true}
+                  - {Variable: $.scenario.name, StringEquals: reject}
+                Next: Abandon scenario
+            Default: Done
+          RunFailed: {Type: Fail, Error: UatRunFailed, CausePath: States.JsonToString($.state)}
+          Done: {Type: Succeed}
+          CleanupFailed: {Type: Fail, Error: UatCleanupFailed, CausePath: States.JsonToString($.state)}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        OfferArn: {Ref: OfferStage}
+        ApplicationArn: {Ref: ApplicationStage}
+        AccountLockArn: {Ref: AccountLockStage}
+        CreditApprovalArn: {Ref: CreditApprovalStage}
+        LoanArn: {Ref: LoanStage}
+        RepaymentsArn: {Ref: RepaymentsStage}
+        ReportingArn: {Ref: ReportingStage}
+    DependsOn: [UatHappyPathRoleDefaultPolicy4F51C326]
+  CleanupOnlyTest:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-CleanupOnly'}
+      RoleArn: {'Fn::GetAtt': [UatStageRole, Arn]}
+      Definition:
+        Comment: 'Cleans up the ids in its input: start it with a failed or stopped run''s runId and ids.'
+        TimeoutSeconds: 1800
+        StartAt: CleanupOnlyInit
+        States:
+          CleanupOnlyInit: {Type: Pass, Parameters: {input.$: $, state.$: $}, Next: CleanupOnly}
+          CleanupOnly:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: CleanupOnly}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.cleanupError
+                Next: CleanupOnlyThrew
+            Next: CleanupOnlyOutcome
+          CleanupOnlyThrew:
+            Type: Pass
+            Result: true
+            ResultPath: $.state.cleanupFailed
+            Next: CleanupOnlyOutcome
+          CleanupOnlyOutcome:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.state.cleanupFailed, IsPresent: true}
+                  - {Variable: $.state.cleanupFailed, BooleanEquals: true}
+                Next: CleanupFailed
+            Default: Done
+          Done: {Type: Succeed}
+          CleanupFailed: {Type: Fail, Error: UatCleanupFailed, CausePath: States.JsonToString($.state)}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+    DependsOn: [UatStageRolePolicy]
+  # A run from an LPG id: reads the id once (Start from id), then runs the one stage that goes on from it, with the
+  # steps the partner's resource has done passing through. No cleanup: what it touches is the partner's (a run with no
+  # id leaves its own new offer open, to go on from). With planOnly it stops after Start from id, so the CLI can show
+  # what the stage would change before it runs.
+  FromIdTest:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-FromId'}
+      RoleArn: {'Fn::GetAtt': [UatHappyPathRole1DDE5F27, Arn]}
+      Definition:
+        Comment: 'Runs one stage from an LPG id: give {"id": "<your LPG id>"} (an offer, application, credit approval or loan; none: the offer stage) and optionally "scenario": "reject" or "abandon", "repayments": true (not includeRepayments), "merchantIndex", the run settings (pricing, amount, apr, repaymentRate, term, termUnit, processingFee; "uatConfig": {the same, from uat.config; with "repayments": true leave out pricing, repaymentRate and termUnit, which the loan decides}), "planOnly": true and "expectStage" (the stage a plan showed); "read": [ids] with planOnly only reads each ids status; any other key is refused and nothing runs. Start from id reads the id and picks the stage; the steps your resource has done pass through. Nothing is cleaned up: the output state lists every open id.'
+        TimeoutSeconds: 1800
+        StartAt: Check run name
+        States:
+          Check run name:
+            Type: Choice
+            QueryLanguage: JSONata
+            Choices:
+              - Condition: '{% $length($states.context.Execution.Name) > 55 %}'
+                Next: Run name too long
+            Default: From id settings
+          Run name too long: {Type: Fail, Error: UatRunNameTooLong, Cause: 'The execution name has more than 55 characters, the limit every connection test keeps for its stages'' runs (<name>-<stage>). Start the run again with a shorter name, or none.'}
+          From id settings: {Type: Pass, Parameters: {given.$: $, defaults: {id: '', expectStage: '', read: [], scenario: happy, repayments: false, planOnly: false, merchantIndex: 0, pricing: '', amount: '', apr: '', repaymentRate: '', term: '', termUnit: '', processingFee: '', uatConfig: {}}}, Next: Merge settings}
+          Merge settings: {Type: Pass, Parameters: {given.$: 'States.JsonMerge($.defaults, $.given, false)'}, Next: Init}
+          Init:
+            Type: Pass
+            Parameters: {input: {merchantIndex.$: $.given.merchantIndex, scenario.$: $.given.scenario, includeRepayments.$: $.given.repayments, pricing.$: $.given.pricing, amount.$: $.given.amount, apr.$: $.given.apr, repaymentRate.$: $.given.repaymentRate, term.$: $.given.term, termUnit.$: $.given.termUnit, processingFee.$: $.given.processingFee, uatConfig.$: $.given.uatConfig}, planOnly.$: $.given.planOnly, options.$: $.given, state: {runId.$: 'States.Format(''{}-{}-{}'', $$.Execution.Name, States.UUID(), $.given.scenario)', fromId: {id.$: $.given.id, expect.$: $.given.expectStage, read.$: $.given.read}}}
+            Next: Preflight
+          Preflight:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: Preflight}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: RunFailed}]
+            Next: Check Preflight
+          Check Preflight:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: RunFailed
+            Default: Start from id
+          Start from id:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, options.$: $.options, step: StartFromId}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Not started}]
+            Next: Check start
+          Check start:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Not started
+            Default: Plan only?
+          # Start from id did not start the stage: a plan ends here Done with what it found (or why it refused); any
+          # other run fails, and a Lambda that failed past its retries fails any run. Preflight's failure fails the run.
+          Not started:
+            Type: Choice
+            Choices:
+              - Variable: $.error
+                IsPresent: true
+                Next: RunFailed
+              - Or:
+                  - And:
+                      - {Variable: $.planOnly, IsBoolean: true}
+                      - {Variable: $.planOnly, BooleanEquals: false}
+                  - And:
+                      - {Variable: $.planOnly, IsString: true}
+                      - {Variable: $.planOnly, StringEquals: 'false'}
+                Next: RunFailed
+            Default: Done
+          # Only a planOnly of false (or none: a console start runs) runs the stage; any other value is a plan. A
+          # misspelt key never runs it: Start from id refuses a key a run from an id does not read.
+          Plan only?:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.planOnly, IsBoolean: true}
+                      - {Variable: $.planOnly, BooleanEquals: false}
+                  - And:
+                      - {Variable: $.planOnly, IsString: true}
+                      - {Variable: $.planOnly, StringEquals: 'false'}
+                Next: Reject or abandon?
+            Default: Done
+          Reject or abandon?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.input.scenario, IsString: true}
+                  - {Variable: $.input.scenario, StringEquals: reject}
+                Next: Reject scenario
+              - And:
+                  - {Variable: $.input.scenario, IsString: true}
+                  - {Variable: $.input.scenario, StringEquals: abandon}
+                Next: Abandon scenario
+            Default: Happy scenario
+          Happy scenario: {Type: Pass, Result: {name: happy, start: StartHappy}, ResultPath: $.scenario, Next: 'Which stage?'}
+          Reject scenario: {Type: Pass, Result: {name: reject, start: StartReject}, ResultPath: $.scenario, Next: 'Which stage?'}
+          Abandon scenario: {Type: Pass, Result: {name: abandon, start: StartAbandon}, ResultPath: $.scenario, Next: 'Which stage?'}
+          Which stage?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.state.fromId.stage, IsPresent: true}
+                  - {Variable: $.state.fromId.stage, IsString: true}
+                  - {Variable: $.state.fromId.stage, StringEquals: Offer}
+                Next: Offer
+              - And:
+                  - {Variable: $.state.fromId.stage, IsPresent: true}
+                  - {Variable: $.state.fromId.stage, IsString: true}
+                  - {Variable: $.state.fromId.stage, StringEquals: Application}
+                Next: Application
+              - And:
+                  - {Variable: $.state.fromId.stage, IsPresent: true}
+                  - {Variable: $.state.fromId.stage, IsString: true}
+                  - {Variable: $.state.fromId.stage, StringEquals: AccountLock}
+                Next: Account lock
+              - And:
+                  - {Variable: $.state.fromId.stage, IsPresent: true}
+                  - {Variable: $.state.fromId.stage, IsString: true}
+                  - {Variable: $.state.fromId.stage, StringEquals: CreditApproval}
+                Next: Credit approval
+              - And:
+                  - {Variable: $.state.fromId.stage, IsPresent: true}
+                  - {Variable: $.state.fromId.stage, IsString: true}
+                  - {Variable: $.state.fromId.stage, StringEquals: Loan}
+                Next: Loan
+              - And:
+                  - {Variable: $.state.fromId.stage, IsPresent: true}
+                  - {Variable: $.state.fromId.stage, IsString: true}
+                  - {Variable: $.state.fromId.stage, StringEquals: Repayments}
+                Next: Repayments
+              - And:
+                  - {Variable: $.state.fromId.stage, IsPresent: true}
+                  - {Variable: $.state.fromId.stage, IsString: true}
+                  - {Variable: $.state.fromId.stage, StringEquals: Reporting}
+                Next: Reporting
+            Default: RunFailed
+          Offer:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${OfferArn}
+              Name.$: States.Format('{}-fromid-offer', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Check stage}]
+            Next: Check stage
+          Application:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${ApplicationArn}
+              Name.$: States.Format('{}-fromid-application', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Check stage}]
+            Next: Check stage
+          Account lock:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${AccountLockArn}
+              Name.$: States.Format('{}-fromid-lock', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Check stage}]
+            Next: Check stage
+          Credit approval:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${CreditApprovalArn}
+              Name.$: States.Format('{}-fromid-credit', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Check stage}]
+            Next: Check stage
+          Loan:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${LoanArn}
+              Name.$: States.Format('{}-fromid-loan', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Check stage}]
+            Next: Check stage
+          Repayments:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${RepaymentsArn}
+              Name.$: States.Format('{}-fromid-repayments', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Check stage}]
+            Next: Check stage
+          Reporting:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Parameters:
+              StateMachineArn: ${ReportingArn}
+              Name.$: States.Format('{}-fromid-reporting', $$.Execution.Name)
+              Input: {input.$: $.input, state.$: $.state, scenario.$: $.scenario, AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$: $$.Execution.Id}
+            OutputPath: $.Output
+            Retry:
+              - ErrorEquals: [StepFunctions.ExecutionLimitExceededException, StepFunctions.AWSStepFunctionsException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Check stage}]
+            Next: Check stage
+          Check stage:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: RunFailed
+            Default: Done
+          RunFailed: {Type: Fail, Error: UatRunFailed, CausePath: States.JsonToString($.state)}
+          Done: {Type: Succeed}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        OfferArn: {Ref: OfferStage}
+        ApplicationArn: {Ref: ApplicationStage}
+        AccountLockArn: {Ref: AccountLockStage}
+        CreditApprovalArn: {Ref: CreditApprovalStage}
+        LoanArn: {Ref: LoanStage}
+        RepaymentsArn: {Ref: RepaymentsStage}
+        ReportingArn: {Ref: ReportingStage}
+    DependsOn: [UatHappyPathRoleDefaultPolicy4F51C326]
+  # Each stage times out after 600 s, far above the seconds a stage takes, so that a hung stage fails its box
+  # and its test still has the time of its 1800 s to clean up.
+  OfferStage:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-Stage-Offer'}
+      RoleArn: {'Fn::GetAtt': [UatStageRole, Arn]}
+      Definition:
+        Comment: 'The offer stage of a connection test, started by the test''s state machine. Its steps run in turn; once one fails, the rest pass through without calling LPG, and Stage result says the stage failed. It always succeeds and returns the run state; started on its own, not by a test, it fails at once.'
+        TimeoutSeconds: 600
+        StartAt: Started by a test?
+        States:
+          # In every stage: this catches a stage started by mistake. It is not access control, as the input and the
+          # name are the caller's: docs/run-policy.json's Deny is what keeps run-only users from starting a stage.
+          Started by a test?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsPresent: true}
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsString: true}
+                  - Or:
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Happy:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-AccountLock:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Reject:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Abandon:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-All:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-FromId:*'}
+                  - Or:
+                      - {Variable: $$.Execution.Name, StringMatches: '*-offer'}
+                      - {Variable: $$.Execution.Name, StringMatches: '*-all-offer-*'}
+                Next: StartScenario
+            Default: Not started by a test
+          Not started by a test: {Type: Fail, Error: UatStageStartedAlone, Cause: 'Start a test (${TestPrefix}-Happy, -AccountLock, -Reject, -Abandon or -All) or a run from an id (-FromId), not a stage: a stage runs as part of one, which starts it.'}
+          StartScenario:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step.$: $.scenario.start}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Offer failed}]
+            Next: CreateOffer
+          CreateOffer:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: CreateOffer}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Offer failed}]
+            Next: InquireOffer
+          InquireOffer:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: InquireOffer}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Offer failed}]
+            Next: Stage result
+          # In every stage: the steps chain straight on, so a stage reads as one column; after a failure each later
+          # step's Lambda call returns the state as it is (StepDispatcher.passesThrough). Stage result and <Stage>
+          # failed show in the graph where a stage failed; its test's Check <Stage> sends the failure to cleanup.
+          Stage result:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Offer failed
+            Default: Stage done
+          Offer failed: {Type: Pass, Next: Stage done}
+          Stage done: {Type: Succeed}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        TestPrefix: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}'}
+    DependsOn: [UatStageRolePolicy]
+  ApplicationStage:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-Stage-Application'}
+      RoleArn: {'Fn::GetAtt': [UatStageRole, Arn]}
+      Definition:
+        Comment: 'The application stage of a connection test, started by the test''s state machine. Its steps run in turn; once one fails, the rest pass through without calling LPG, and Stage result says the stage failed. It always succeeds and returns the run state; started on its own, not by a test, it fails at once.'
+        TimeoutSeconds: 600
+        StartAt: Started by a test?
+        States:
+          Started by a test?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsPresent: true}
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsString: true}
+                  - Or:
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Happy:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-AccountLock:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Reject:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Abandon:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-All:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-FromId:*'}
+                  - Or:
+                      - {Variable: $$.Execution.Name, StringMatches: '*-application'}
+                      - {Variable: $$.Execution.Name, StringMatches: '*-all-application-*'}
+                Next: CreateApplication
+            Default: Not started by a test
+          Not started by a test: {Type: Fail, Error: UatStageStartedAlone, Cause: 'Start a test (${TestPrefix}-Happy, -AccountLock, -Reject, -Abandon or -All) or a run from an id (-FromId), not a stage: a stage runs as part of one, which starts it.'}
+          CreateApplication:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: CreateApplication}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: ReceiveApplication
+          ReceiveApplication:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: ReceiveApplication}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: Approve, reject or abandon
+          Approve, reject or abandon:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.scenario.name, IsPresent: true}
+                  - {Variable: $.scenario.name, IsString: true}
+                  - {Variable: $.scenario.name, StringEquals: reject}
+                Next: RejectApplication
+              - And:
+                  - {Variable: $.scenario.name, IsPresent: true}
+                  - {Variable: $.scenario.name, IsString: true}
+                  - {Variable: $.scenario.name, StringEquals: abandon}
+                Next: AbandonApplication
+            Default: ApproveApplication
+          ApproveApplication:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: ApproveApplication}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: Lock or confirm
+          Lock or confirm:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.state.accountLockRequired, IsPresent: true}
+                  - {Variable: $.state.accountLockRequired, BooleanEquals: true}
+                Next: Stage result
+            Default: ConfirmApplication
+          ConfirmApplication:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: ConfirmApplication}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: Stage result
+          RejectApplication:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: RejectApplication}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: VerifyRejected
+          VerifyRejected:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: VerifyRejected}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: Stage result
+          AbandonApplication:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: AbandonApplication}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: VerifyAbandoned
+          VerifyAbandoned:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: VerifyAbandoned}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Application failed}]
+            Next: Stage result
+          Stage result:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Application failed
+            Default: Stage done
+          Application failed: {Type: Pass, Next: Stage done}
+          Stage done: {Type: Succeed}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        TestPrefix: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}'}
+    DependsOn: [UatStageRolePolicy]
+  AccountLockStage:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-Stage-AccountLock'}
+      RoleArn: {'Fn::GetAtt': [UatStageRole, Arn]}
+      Definition:
+        Comment: 'The account lock stage of a connection test, started by the test''s state machine. Its steps run in turn; once one fails, the rest pass through without calling LPG, and Stage result says the stage failed. It always succeeds and returns the run state; started on its own, not by a test, it fails at once.'
+        TimeoutSeconds: 600
+        StartAt: Started by a test?
+        States:
+          Started by a test?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsPresent: true}
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsString: true}
+                  - Or:
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Happy:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-AccountLock:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Reject:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Abandon:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-All:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-FromId:*'}
+                  - Or:
+                      - {Variable: $$.Execution.Name, StringMatches: '*-lock'}
+                      - {Variable: $$.Execution.Name, StringMatches: '*-all-lock-*'}
+                Next: LockAccountAndConfirm
+            Default: Not started by a test
+          Not started by a test: {Type: Fail, Error: UatStageStartedAlone, Cause: 'Start a test (${TestPrefix}-Happy, -AccountLock, -Reject, -Abandon or -All) or a run from an id (-FromId), not a stage: a stage runs as part of one, which starts it.'}
+          LockAccountAndConfirm:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: LockAccountAndConfirm}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals: [Lambda.TooManyRequestsException]
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Account lock failed}]
+            Next: ConfirmAccountLock
+          ConfirmAccountLock:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: ConfirmAccountLock}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Account lock failed}]
+            Next: Stage result
+          Stage result:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Account lock failed
+            Default: Stage done
+          Account lock failed: {Type: Pass, Next: Stage done}
+          Stage done: {Type: Succeed}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        TestPrefix: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}'}
+    DependsOn: [UatStageRolePolicy]
+  CreditApprovalStage:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-Stage-CreditApproval'}
+      RoleArn: {'Fn::GetAtt': [UatStageRole, Arn]}
+      Definition:
+        Comment: 'The credit approval stage of a connection test, started by the test''s state machine. Its steps run in turn; once one fails, the rest pass through without calling LPG, and Stage result says the stage failed. It always succeeds and returns the run state; started on its own, not by a test, it fails at once.'
+        TimeoutSeconds: 600
+        StartAt: Started by a test?
+        States:
+          Started by a test?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsPresent: true}
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsString: true}
+                  - Or:
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Happy:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-AccountLock:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Reject:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Abandon:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-All:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-FromId:*'}
+                  - Or:
+                      - {Variable: $$.Execution.Name, StringMatches: '*-credit'}
+                      - {Variable: $$.Execution.Name, StringMatches: '*-all-credit-*'}
+                Next: CreateCreditApproval
+            Default: Not started by a test
+          Not started by a test: {Type: Fail, Error: UatStageStartedAlone, Cause: 'Start a test (${TestPrefix}-Happy, -AccountLock, -Reject, -Abandon or -All) or a run from an id (-FromId), not a stage: a stage runs as part of one, which starts it.'}
+          CreateCreditApproval:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: CreateCreditApproval}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals: [Lambda.TooManyRequestsException]
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Credit approval failed}]
+            Next: Stage result
+          Stage result:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Credit approval failed
+            Default: WaitAfterCreditApproval
+          WaitAfterCreditApproval: {Type: Wait, Seconds: 15, Next: Stage done}
+          Credit approval failed: {Type: Pass, Next: Stage done}
+          Stage done: {Type: Succeed}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        TestPrefix: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}'}
+    DependsOn: [UatStageRolePolicy]
+  LoanStage:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-Stage-Loan'}
+      RoleArn: {'Fn::GetAtt': [UatStageRole, Arn]}
+      Definition:
+        Comment: 'The loan stage of a connection test, started by the test''s state machine. Its steps run in turn; once one fails, the rest pass through without calling LPG, and Stage result says the stage failed. It always succeeds and returns the run state; started on its own, not by a test, it fails at once.'
+        TimeoutSeconds: 600
+        StartAt: Started by a test?
+        States:
+          Started by a test?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsPresent: true}
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsString: true}
+                  - Or:
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Happy:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-AccountLock:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Reject:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Abandon:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-All:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-FromId:*'}
+                  - Or:
+                      - {Variable: $$.Execution.Name, StringMatches: '*-loan'}
+                      - {Variable: $$.Execution.Name, StringMatches: '*-all-loan-*'}
+                Next: CreateLoan
+            Default: Not started by a test
+          Not started by a test: {Type: Fail, Error: UatStageStartedAlone, Cause: 'Start a test (${TestPrefix}-Happy, -AccountLock, -Reject, -Abandon or -All) or a run from an id (-FromId), not a stage: a stage runs as part of one, which starts it.'}
+          CreateLoan:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: CreateLoan}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Loan failed}]
+            Next: Stage result
+          Stage result:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Loan failed
+            Default: WaitAfterLoan
+          WaitAfterLoan: {Type: Wait, Seconds: 10, Next: Stage done}
+          Loan failed: {Type: Pass, Next: Stage done}
+          Stage done: {Type: Succeed}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        TestPrefix: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}'}
+    DependsOn: [UatStageRolePolicy]
+  RepaymentsStage:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-Stage-Repayments'}
+      RoleArn: {'Fn::GetAtt': [UatStageRole, Arn]}
+      Definition:
+        Comment: 'The repayments stage of a connection test, started by the test''s state machine. Its steps run in turn; once one fails, the rest pass through without calling LPG, and Stage result says the stage failed. It always succeeds and returns the run state; started on its own, not by a test, it fails at once.'
+        TimeoutSeconds: 600
+        StartAt: Started by a test?
+        States:
+          Started by a test?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsPresent: true}
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsString: true}
+                  - Or:
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Happy:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-AccountLock:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Reject:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Abandon:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-All:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-FromId:*'}
+                  - Or:
+                      - {Variable: $$.Execution.Name, StringMatches: '*-repayments'}
+                      - {Variable: $$.Execution.Name, StringMatches: '*-all-repayments-*'}
+                Next: CreateRepaymentSchedule
+            Default: Not started by a test
+          Not started by a test: {Type: Fail, Error: UatStageStartedAlone, Cause: 'Start a test (${TestPrefix}-Happy, -AccountLock, -Reject, -Abandon or -All) or a run from an id (-FromId), not a stage: a stage runs as part of one, which starts it.'}
+          CreateRepaymentSchedule:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: CreateRepaymentSchedule}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals: [Lambda.TooManyRequestsException]
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Repayments failed}]
+            Next: PayInstallment
+          PayInstallment:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: PayInstallment}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Repayments failed}]
+            Next: VerifyRepaymentSchedule
+          VerifyRepaymentSchedule:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: VerifyRepaymentSchedule}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Repayments failed}]
+            Next: GetRepaymentDetail
+          GetRepaymentDetail:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: GetRepaymentDetail}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Repayments failed}]
+            Next: Stage result
+          Stage result:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Repayments failed
+            Default: Stage done
+          Repayments failed: {Type: Pass, Next: Stage done}
+          Stage done: {Type: Succeed}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        TestPrefix: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}'}
+    DependsOn: [UatStageRolePolicy]
+  ReportingStage:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}-Stage-Reporting'}
+      RoleArn: {'Fn::GetAtt': [UatStageRole, Arn]}
+      Definition:
+        Comment: 'The reporting stage of a connection test, started by the test''s state machine. Its steps run in turn; once one fails, the rest pass through without calling LPG, and Stage result says the stage failed. It always succeeds and returns the run state; started on its own, not by a test, it fails at once.'
+        TimeoutSeconds: 600
+        StartAt: Started by a test?
+        States:
+          Started by a test?:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsPresent: true}
+                  - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, IsString: true}
+                  - Or:
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Happy:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-AccountLock:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Reject:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-Abandon:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-All:*'}
+                      - {Variable: $.AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID, StringMatches: 'arn:*:states:*:*:execution:${TestPrefix}-FromId:*'}
+                  - Or:
+                      - {Variable: $$.Execution.Name, StringMatches: '*-reporting'}
+                      - {Variable: $$.Execution.Name, StringMatches: '*-all-reporting-*'}
+                Next: ReportLoanData
+            Default: Not started by a test
+          Not started by a test: {Type: Fail, Error: UatStageStartedAlone, Cause: 'Start a test (${TestPrefix}-Happy, -AccountLock, -Reject, -Abandon or -All) or a run from an id (-FromId), not a stage: a stage runs as part of one, which starts it.'}
+          ReportLoanData:
+            Type: Task
+            Resource: ${RunnerArn}
+            Parameters: {input.$: $.input, state.$: $.state, step: ReportLoanData}
+            ResultPath: $.state
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ClientExecutionTimeoutException
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2
+                MaxAttempts: 6
+                BackoffRate: 2
+            Catch: [{ErrorEquals: [States.ALL], ResultPath: $.error, Next: Reporting failed}]
+            Next: Stage result
+          Stage result:
+            Type: Choice
+            Choices:
+              - Or:
+                  - And:
+                      - {Variable: $.state.failed, IsPresent: true}
+                      - {Variable: $.state.failed, BooleanEquals: true}
+                  - {Variable: $.error, IsPresent: true}
+                Next: Reporting failed
+            Default: Stage done
+          Reporting failed: {Type: Pass, Next: Stage done}
+          Stage done: {Type: Succeed}
+      DefinitionSubstitutions:
+        RunnerArn: {'Fn::GetAtt': [UatRunner496F9A21, Arn]}
+        TestPrefix: {'Fn::Sub': 'ConnectionTest-${AWS::StackName}'}
+    DependsOn: [UatStageRolePolicy]
+  RunFailedAlarm2D8E4400:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: 'A connection test failed, timed out or was stopped (Happy, AccountLock and All; the other two alarms cover Reject, Abandon and CleanupOnly, and the FromId machine: an alarm takes at most 10 metrics). A failed run has cleaned up unless it ended in CleanupFailed or one of its stages'' own executions was stopped or failed; for those, a timed-out or a stopped run, run ./uat.sh cleanup <execution>, or start the CleanupOnly state machine with the run''s runId and ids, from its Fail cause or the last task output in its history (for a stage stopped or failed on its own, from that stage execution''s history, <run>-<test>-<stage>, which ./uat.sh cleanup reads for you).'
+      AlarmActions:
+        Fn::If: [HasAlarmTopic, [{Ref: AlarmTopicArn}], {Ref: 'AWS::NoValue'}]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      EvaluationPeriods: 1
+      Metrics:
+        - {Expression: 'FILL(failedHappy, 0) + FILL(timedOutHappy, 0) + FILL(abortedHappy, 0) + FILL(failedAccountLock, 0) + FILL(timedOutAccountLock, 0) + FILL(abortedAccountLock, 0) + FILL(failedAll, 0) + FILL(timedOutAll, 0) + FILL(abortedAll, 0)', Id: expr_1, ReturnData: true}
+        - Id: failedHappy
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: UatHappyPathD2D8D89C}}]
+              MetricName: ExecutionsFailed
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: timedOutHappy
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: UatHappyPathD2D8D89C}}]
+              MetricName: ExecutionsTimedOut
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: abortedHappy
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: UatHappyPathD2D8D89C}}]
+              MetricName: ExecutionsAborted
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: failedAccountLock
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: AccountLockTest}}]
+              MetricName: ExecutionsFailed
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: timedOutAccountLock
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: AccountLockTest}}]
+              MetricName: ExecutionsTimedOut
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: abortedAccountLock
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: AccountLockTest}}]
+              MetricName: ExecutionsAborted
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: failedAll
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: AllTest}}]
+              MetricName: ExecutionsFailed
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: timedOutAll
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: AllTest}}]
+              MetricName: ExecutionsTimedOut
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: abortedAll
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: AllTest}}]
+              MetricName: ExecutionsAborted
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+      Threshold: 1
+      TreatMissingData: notBreaching
+  RunFailedAlarmOtherTests:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: 'A connection test failed, timed out or was stopped (Reject, Abandon and CleanupOnly; the other two alarms cover Happy, AccountLock and All, and the FromId machine: an alarm takes at most 10 metrics). A failed run has cleaned up unless it ended in CleanupFailed or one of its stages'' own executions was stopped or failed; for those, a timed-out or a stopped run, run ./uat.sh cleanup <execution>, or start the CleanupOnly state machine with the run''s runId and ids, from its Fail cause or the last task output in its history (for a stage stopped or failed on its own, from that stage execution''s history, <run>-<test>-<stage>, which ./uat.sh cleanup reads for you).'
+      AlarmActions:
+        Fn::If: [HasAlarmTopic, [{Ref: AlarmTopicArn}], {Ref: 'AWS::NoValue'}]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      EvaluationPeriods: 1
+      Metrics:
+        - {Expression: 'FILL(failedReject, 0) + FILL(timedOutReject, 0) + FILL(abortedReject, 0) + FILL(failedAbandon, 0) + FILL(timedOutAbandon, 0) + FILL(abortedAbandon, 0) + FILL(failedCleanupOnly, 0) + FILL(timedOutCleanupOnly, 0) + FILL(abortedCleanupOnly, 0)', Id: expr_1, ReturnData: true}
+        - Id: failedReject
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: RejectTest}}]
+              MetricName: ExecutionsFailed
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: timedOutReject
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: RejectTest}}]
+              MetricName: ExecutionsTimedOut
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: abortedReject
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: RejectTest}}]
+              MetricName: ExecutionsAborted
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: failedAbandon
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: AbandonTest}}]
+              MetricName: ExecutionsFailed
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: timedOutAbandon
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: AbandonTest}}]
+              MetricName: ExecutionsTimedOut
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: abortedAbandon
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: AbandonTest}}]
+              MetricName: ExecutionsAborted
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: failedCleanupOnly
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: CleanupOnlyTest}}]
+              MetricName: ExecutionsFailed
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: timedOutCleanupOnly
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: CleanupOnlyTest}}]
+              MetricName: ExecutionsTimedOut
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: abortedCleanupOnly
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: CleanupOnlyTest}}]
+              MetricName: ExecutionsAborted
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+      Threshold: 1
+      TreatMissingData: notBreaching
+  # A run from an LPG id: the other two alarms are full (an alarm takes at most 10 metrics).
+  RunFailedAlarmFromId:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: 'A run from an LPG id (FromId) failed, timed out or was stopped; a refused id (nothing changed) counts too, as does a failed plan or status read (plan-*, read-*: from ./uat.sh run <id> or ./uat.sh sellers; they change nothing). It cleans nothing up by design. A failed run''s Fail cause lists the ids it held when it ended, the partner''s own (fromId.given) included, but not what a stage made if that stage''s own execution failed, timed out or was stopped (read it from <run>-fromid-<stage>). Do not start CleanupOnly with these ids by hand: it would close the partner''s own resources too.'
+      AlarmActions:
+        Fn::If: [HasAlarmTopic, [{Ref: AlarmTopicArn}], {Ref: 'AWS::NoValue'}]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      EvaluationPeriods: 1
+      Metrics:
+        - {Expression: 'FILL(failedFromId, 0) + FILL(timedOutFromId, 0) + FILL(abortedFromId, 0)', Id: expr_1, ReturnData: true}
+        - Id: failedFromId
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: FromIdTest}}]
+              MetricName: ExecutionsFailed
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: timedOutFromId
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: FromIdTest}}]
+              MetricName: ExecutionsTimedOut
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: abortedFromId
+          MetricStat:
+            Metric:
+              Dimensions: [{Name: StateMachineArn, Value: {Ref: FromIdTest}}]
+              MetricName: ExecutionsAborted
+              Namespace: AWS/States
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+      Threshold: 1
+      TreatMissingData: notBreaching
+Conditions:
+  HasCodeObjectVersion: {'Fn::Not': [{'Fn::Equals': [{Ref: CodeObjectVersion}, '']}]}
+  HasPermissionsBoundary: {'Fn::Not': [{'Fn::Equals': [{Ref: PermissionsBoundaryArn}, '']}]}
+  HasAlarmTopic: {'Fn::Not': [{'Fn::Equals': [{Ref: AlarmTopicArn}, '']}]}
+Outputs:
+  # Each test's state machine, as ./uat.sh finds them; StateMachineArn is the Happy test's, and ./uat.sh reads it to
+  # tell a deployed stack.
+  StateMachineArn: {Value: {Ref: UatHappyPathD2D8D89C}}
+  HappyStateMachineArn: {Value: {Ref: UatHappyPathD2D8D89C}}
+  AccountLockStateMachineArn: {Value: {Ref: AccountLockTest}}
+  RejectStateMachineArn: {Value: {Ref: RejectTest}}
+  AbandonStateMachineArn: {Value: {Ref: AbandonTest}}
+  AllStateMachineArn: {Value: {Ref: AllTest}}
+  CleanupOnlyStateMachineArn: {Value: {Ref: CleanupOnlyTest}}
+  FromIdStateMachineArn: {Value: {Ref: FromIdTest}}
+  SecretArn: {Value: {Ref: PartnerSecret}}

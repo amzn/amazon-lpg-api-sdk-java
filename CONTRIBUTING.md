@@ -41,9 +41,10 @@ GitHub provides additional document on [forking a repository](https://help.githu
 
 
 ## How contributions are merged
-This SDK is developed in Amazon's internal repository, and this GitHub repository receives one commit per release.
-Accepted pull requests are therefore not merged here directly: we apply the change internally with credit to its
-author, and it appears in the next release.
+This SDK is developed in Amazon's internal repository. This GitHub repository receives a commit for each release and,
+between releases, occasional documentation or code updates; code changes reach Maven Central with the next release.
+Accepted contributions are not merged here directly: we apply the change internally, credit its author in
+[CHANGES.md](CHANGES.md), and it reaches this repository with the next update or release.
 
 
 ## Finding contributions to work on
