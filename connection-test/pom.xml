@@ -27,7 +27,7 @@
         <!-- Kept in step with the SDK's google-http-client; dependencyConvergence enforces it. -->
         <google-http-client.version>1.47.1</google-http-client.version>
         <aws.sdk.version>2.55.11</aws.sdk.version>
-        <aws-lambda-java-core.version>1.4.0</aws-lambda-java-core.version>
+        <aws-lambda-java-core.version>1.4.1</aws-lambda-java-core.version>
         <slf4j-nop.version>1.7.36</slf4j-nop.version>
         <pdfbox.version>3.0.8</pdfbox.version>
         <junit.version>5.14.4</junit.version>
