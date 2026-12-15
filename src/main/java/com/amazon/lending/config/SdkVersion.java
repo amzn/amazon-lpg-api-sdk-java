@@ -17,7 +17,7 @@
 package com.amazon.lending.config;
 
 public final class SdkVersion {
-    public static final String SDK_VERSION = "20261021";
+    public static final String SDK_VERSION = "20261214";
 
     private SdkVersion() {}
 }

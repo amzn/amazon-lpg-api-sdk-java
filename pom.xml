@@ -5,7 +5,7 @@
     <groupId>software.amazon.lending</groupId>
     <artifactId>amazon-lpg-api-sdk-java</artifactId>
     <packaging>jar</packaging>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
 
     <name>Amazon Lending Partner Gateway Java SDK</name>
     <description>Java SDK for integration with Amazon's Lending Partner Gateway.</description>
@@ -39,7 +39,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
         <!-- Must equal SdkVersion.SDK_VERSION; SdkVersionTest enforces it. -->
-        <lpg.sdk.version>20261021</lpg.sdk.version>
+        <lpg.sdk.version>20261214</lpg.sdk.version>
 
         <!-- Filled in by jacoco:prepare-agent; empty when JaCoCo is skipped. -->
         <argLine></argLine>

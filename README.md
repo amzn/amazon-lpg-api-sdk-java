@@ -12,21 +12,21 @@ Maven:
 <dependency>
     <groupId>software.amazon.lending</groupId>
     <artifactId>amazon-lpg-api-sdk-java</artifactId>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
 </dependency>
 ```
 
 Gradle:
 
 ```groovy
-implementation 'software.amazon.lending:amazon-lpg-api-sdk-java:1.0.0'
+implementation 'software.amazon.lending:amazon-lpg-api-sdk-java:1.0.1'
 ```
 
-Available on Maven Central from 1.0.0.
+Available on [Maven Central](https://central.sonatype.com/artifact/software.amazon.lending/amazon-lpg-api-sdk-java) from 1.0.0.
 
 ## Requirements
 
-Java 8 or later; the SDK is built and tested on Java 8 and Java 17.
+Java 8 or later; the SDK is built and tested on Java 8 and Java 17. On Java 8, request signing (PS256) needs update 261 or later.
 
 You also need the credentials and keys issued during Amazon Lending partner
 onboarding: an allowlisted IAM role, an API key, the RSA key pairs you register
@@ -983,7 +983,7 @@ publishing to Maven Central.
 ## Dependencies
 
 This is the full runtime dependency closure that Maven resolves for a project depending
-on `software.amazon.lending:amazon-lpg-api-sdk-java:1.0.0`: the SDK's direct dependencies
+on `software.amazon.lending:amazon-lpg-api-sdk-java:1.0.1`: the SDK's direct dependencies
 and everything they bring in. Each licence is the one declared in that artifact's pom, or
 in the parent pom it inherits from. To check it against your own build, run
 `mvn dependency:tree` in your project.

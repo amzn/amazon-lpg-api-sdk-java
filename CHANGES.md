@@ -1,3 +1,7 @@
+### Version 1.0.1 - 2026-12-14
+* Documentation only: the README links to the SDK's page on Maven Central, and its
+  installation snippets use 1.0.1. The SDK code and its dependencies are unchanged from 1.0.0.
+
 ### Version 1.0.0
 * Initial open-source release of the Lending Partner Gateway Java SDK.
 * Removed stdout logging of request and response payloads; excluded credentials and
